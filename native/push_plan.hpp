@@ -1,4 +1,3 @@
-
 #pragma once
 #include "affine.hpp"
 #include <algorithm>
@@ -83,26 +82,4 @@ template<bool X0,bool X1> inline void strip(const Plan &p,int x,const float *src
     for(int y=p.out.y-2;y>=0;y--) replay<X0,X1,true,true>(p,x,y,src,dst);
     replay<X0,X1,false,true>(p,x,-1,src,dst);
 }
-}
-
-extern "C" cached::Plan* make_plan(Shape in,Shape out,const float *m,int nt,int fused) {
-    if(int64_t(out.x+1)*(out.y+1)>16000000) return nullptr;
-    try { return fused ? cached::build<true>(in,out,m,nt) : cached::build<false>(in,out,m,nt); }
-    catch(const std::bad_alloc&) { return nullptr; }
-}
-extern "C" size_t plan_bytes(const cached::Plan *p) {
-    return sizeof(*p)+sizeof(int)*p->begin.capacity()+sizeof(cached::Point)*p->begin.back();
-}
-extern "C" void drop_plan(cached::Plan *p) { delete p; }
-extern "C" void apply_plan(const cached::Plan *p,const float *src,float *dst,int nt) {
-    int plane=p->out.y*p->out.z;
-    int slabs=std::min(nt*3,p->out.x);
-    #pragma omp parallel for num_threads(nt) schedule(dynamic,1)
-    for(int s=0;s<slabs;s++) {
-        int lo=int(int64_t(s)*p->out.x/slabs),hi=int(int64_t(s+1)*p->out.x/slabs);
-        std::fill(dst+lo*plane,dst+hi*plane,0.f);
-        cached::strip<true,false>(*p,hi-1,src,dst);
-        for(int x=hi-2;x>=lo;x--) cached::strip<true,true>(*p,x,src,dst);
-        cached::strip<false,true>(*p,lo-1,src,dst);
-    }
 }

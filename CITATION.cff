@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use lossless-fast-unires, please cite this software and the original UniRes work."
+message: "If you use lossless-fast-unires, please cite this software and the original UniRes papers."
 title: "lossless-fast-unires: Bit-exact CPU and GPU acceleration for UniRes MRI preprocessing"
 type: software
 authors:
@@ -13,17 +13,19 @@ authors:
     affiliation: "Department of Clinical Neurosciences, University of Cambridge"
 repository-code: "https://github.com/Don-Yin/lossless-fast-unires"
 url: "https://github.com/Don-Yin/lossless-fast-unires"
-doi: "10.5281/zenodo.25821254"
+doi: "10.5281/zenodo.25822075"
 license: MIT
-version: "1.0.0"
+version: "1.0.1"
 date-released: "2026-12-31"
 abstract: >-
-  C++17 / AVX-512 and CUDA bit-exact acceleration of UniRes MRI atlas
-  registration, super-resolution and denoising. Verified across 16 multi-site
-  T1-weighted scans from the public IXI dataset (30.8x to 55.4x on 8 CPU cores;
-  up to 131.6x on a Tesla V100 GPU; 54/54 runs, 234/234 fields and all 54
-  decompressed NIfTI-1 files 0-bit exact against original UniRes) with isolated
-  source-build CLI checks.
+  C++17 / AVX-512 and CUDA bit-exact acceleration of selected UniRes MRI atlas
+  registration, super-resolution and denoising profiles against the original
+  UniRes TorchScript backend. Verified across 16 multi-site T1-weighted IXI
+  scans for registration (30.8x on 8 CPU cores vs CPU8; 7.32x on Tesla V100 vs
+  original V100 and 131.6x vs CPU8, matching CPU1) and IXI002/IXI012
+  super-resolution and denoising profiles (47.3x to 55.4x on 8 CPU cores,
+  matching CPU8), with 54/54 runs, 234/234 fields and 54/54 decompressed
+  NIfTI-1 files 0-bit exact, plus isolated source-build CLI verification.
 keywords:
   - magnetic resonance imaging
   - super-resolution
@@ -31,3 +33,32 @@ keywords:
   - floating-point reproducibility
   - AVX-512
   - CUDA
+references:
+  - type: article
+    title: "A Tool for Super-Resolving Multimodal Clinical MRI"
+    authors:
+      - family-names: Brudfors
+        given-names: Mikael
+      - family-names: Balbastre
+        given-names: Yaël
+      - family-names: Nachev
+        given-names: Parashkev
+      - family-names: Ashburner
+        given-names: John
+    year: 2019
+    url: "https://arxiv.org/abs/1909.01140"
+  - type: conference-paper
+    title: "MRI super-resolution using multi-channel total variation"
+    authors:
+      - family-names: Brudfors
+        given-names: Mikael
+      - family-names: Balbastre
+        given-names: Yaël
+      - family-names: Nachev
+        given-names: Parashkev
+      - family-names: Ashburner
+        given-names: John
+    year: 2018
+    collection-title: "Medical Image Understanding and Analysis"
+    start: 217
+    end: 228

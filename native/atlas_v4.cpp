@@ -1,31 +1,29 @@
-// Cascade Lake only; reuse R3's exact wrap, bounds, and entropy code.
 #include "atlas_halo.cpp"
-#if defined(__AVX512F__) && defined(_OPENMP)
+#if !defined(__AVX512F__) || !defined(_OPENMP)
+#error "Requires AVX-512 and OpenMP"
+#endif
 namespace {
 // A 2x2x2 brick owns the 3x3x3 closure, including the periodic seam.
 // Negative lookup = certified bin; otherwise offset into the compact source.
-constexpr int step=32;
 inline I plus(I a,I b) { return _mm512_add_epi32(a,b); }
 inline I times(I a,int b) { return _mm512_mullo_epi32(a,_mm512_set1_epi32(b)); }
 inline I low(I a) { return _mm512_and_si512(a,_mm512_set1_epi32(1)); }
 inline I high(I a) { return _mm512_srli_epi32(a,1); }
 struct Packet { I brick, offset, fixed; V wx,wy,wz; };
 
-template<bool interior, int mode>
+template<bool interior>
 inline void coords(Packet* p,const float* grid,const int* fixed,int n,int i,const float* m,const int* size,int& bad) {
     __mmask16 mask=(1u<<std::min(16,n-i))-1;
     V x=_mm512_maskz_loadu_ps(mask,grid+i), y=_mm512_maskz_loadu_ps(mask,grid+i+n), z=_mm512_maskz_loadu_ps(mask,grid+i+2*n);
     auto row=[&](const float* a,int dim) {
         V t=_mm512_setzero_ps()+x*_mm512_set1_ps(a[0]);
         t=t+y*_mm512_set1_ps(a[1]); t=t+z*_mm512_set1_ps(a[2]);
-        return span<interior,0,1>(t+_mm512_set1_ps(a[3]),size[dim],1,bad);
+        return span<interior>(t+_mm512_set1_ps(a[3]),size[dim],bad);
     };
     auto a=row(m,0), b=row(m+4,1), c=row(m+8,2);
     int nz=(size[2]+1)/2;
     p->brick=plus(plus(times(high(a.lo),((size[1]+1)/2)*nz),times(high(b.lo),nz)),high(c.lo));
-    if constexpr(mode==6 || mode==7 || mode==9)
-        p->offset=plus(plus(times(low(a.lo),32),times(low(b.lo),16)),times(low(c.lo),8));
-    else p->offset=plus(plus(times(low(a.lo),9),times(low(b.lo),3)),low(c.lo));
+    p->offset=plus(plus(times(low(a.lo),32),times(low(b.lo),16)),times(low(c.lo),8));
     p->wx=a.h; p->wy=b.h; p->wz=c.h;
     p->fixed=_mm512_maskz_loadu_epi32(mask,fixed+i);
 }
@@ -54,92 +52,61 @@ inline void columns(const float* data, I indices, V* out) {
     }
 }
 
-template<int mode>
 inline I interp(const Packet& p,const float* data,int& bad) {
     I code=p.brick;
     auto active=_mm512_cmpge_epi32_mask(code,_mm512_setzero_si512());
     I bins0=_mm512_xor_si512(code,_mm512_set1_epi32(-1));
-    if constexpr(mode==2) return _mm512_mask_set1_epi32(bins0,active,0);
     if (!active) return bins0;
     I idx=plus(code,p.offset);
     V one=_mm512_set1_ps(1),x=one-p.wx,y=one-p.wy,z=one-p.wz;
     V col[8];
-    if constexpr(mode==9) columns(data,_mm512_maskz_mov_epi32(active,idx),col);
+    columns(data,_mm512_maskz_mov_epi32(active,idx),col);
     auto load=[&](int j,V xy,V w) {
-        if constexpr(mode==6 || mode==7 || mode==9) j=(j/9)*4+((j%9)/3)*2+j%3;
-        if constexpr(mode==9) return col[j]*(xy*w);
-        V v=_mm512_mask_i32gather_ps(_mm512_setzero_ps(),active,idx,data+j,4);
-        return v*(xy*w);
+        return col[j]*(xy*w);
     };
     V out=load(0,x*y,z)+load(1,x*y,p.wz);
-    out=(out+load(3,x*p.wy,z))+load(4,x*p.wy,p.wz);
-    out=(out+load(9,p.wx*y,z))+load(10,p.wx*y,p.wz);
-    out=(out+load(12,p.wx*p.wy,z))+load(13,p.wx*p.wy,p.wz);
+    out=(out+load(2,x*p.wy,z))+load(3,x*p.wy,p.wz);
+    out=(out+load(4,p.wx*y,z))+load(5,p.wx*y,p.wz);
+    out=(out+load(6,p.wx*p.wy,z))+load(7,p.wx*p.wy,p.wz);
     I v=_mm512_mask_cvttps_epi32(bins0,active,out);
     if (_mm512_cmpge_epu32_mask(v,_mm512_set1_epi32(1024))) { bad=1; return _mm512_setzero_si512(); }
     return v;
 }
 
-template<int mode>
 int scan(const float* data,const float* grid,const int* fixed,const float* m,const float* boxes,
-         int nx,int ny,int nz,int count,int threads,uint16_t* scratch,float* out,double* phases,const int* tags) {
+         int nx,int ny,int nz,int count,int threads,uint16_t* scratch,float* out,const int* tags) {
     const int size[3]={nx,ny,nz};
     int bad=0;
     Carry over[8];
-    double start=omp_get_wtime();
     #pragma omp parallel num_threads(threads) reduction(|:bad)
     {
         int tid=omp_get_thread_num();
         uint16_t* local=scratch+tid*bins;
         Carry& carry=over[tid]; carry.used=0;
-        // Mode 9 starts with zero scratch and clears each loaded half-line in merge.
-        if constexpr(mode!=9) std::memset(local,0,bins*sizeof(uint16_t));
-        #pragma omp barrier
-        #pragma omp master
-        phases[0]=omp_get_wtime()-start;
         #pragma omp for schedule(static)
         for(int i=0;i<count;i+=tile) {
             Packet buf[tile/16];
             int len=std::min(tile,count-i), packets=(len+15)/16;
             if (len==tile && inside(boxes+(i/tile)*6,m,size)) {
-                for(int j=0;j<packets;j++) coords<true,mode>(buf+j,grid,fixed,count,i+j*16,m,size,bad);
+                for(int j=0;j<packets;j++) coords<true>(buf+j,grid,fixed,count,i+j*16,m,size,bad);
             } else {
-                for(int j=0;j<packets;j++) coords<false,mode>(buf+j,grid,fixed,count,i+j*16,m,size,bad);
+                for(int j=0;j<packets;j++) coords<false>(buf+j,grid,fixed,count,i+j*16,m,size,bad);
             }
             alignas(64) int ids[tile];
             for(int j=0;j<packets;++j) {
                 I code=_mm512_i32gather_epi32(buf[j].brick,tags,4);
                 buf[j].brick=code;
-                if constexpr(mode==6 || mode==8 || mode==9) {
-                    alignas(64) int temp[16];
-                    I off=mode!=8 ? plus(code,buf[j].offset) : code;
-                    _mm512_store_si512(temp,_mm512_max_epi32(off,_mm512_setzero_si512()));
-                    for(int q:temp) {
-                        _mm_prefetch(data+q,_MM_HINT_T0);
-                        if constexpr(mode==8) _mm_prefetch(data+q+16,_MM_HINT_T0);
-                    }
-                }
-                if constexpr(mode==1 || mode==4) {
-                    alignas(64) int temp[16];
-                    _mm512_store_si512(temp,code);
-                    for(int q:temp) if(q>=0) {
-                        _mm_prefetch(data+q,_MM_HINT_T0);
-                        _mm_prefetch(data+q+16,_MM_HINT_T0);
-                    }
-                }
+                alignas(64) int temp[16];
+                I off=plus(code,buf[j].offset);
+                _mm512_store_si512(temp,_mm512_max_epi32(off,_mm512_setzero_si512()));
+                for(int q:temp) _mm_prefetch(data+q,_MM_HINT_T0);
             }
             for(int j=0;j<packets;++j) {
-                I mv=interp<mode>(buf[j],data,bad);
+                I mv=interp(buf[j],data,bad);
                 I ix=plus(buf[j].fixed,_mm512_slli_epi32(mv,8));
                 _mm512_store_si512(ids+j*16,ix);
-                if constexpr(mode==4 || mode==5) {
-                    for(int k=0;k<16;++k) _mm_prefetch(local+ids[j*16+k],_MM_HINT_T0);
-                }
             }
-            if constexpr(mode==3) {
-                // Consume all outputs for the no-count ablation.
-                for(int j=0;j<len;j++) bad |= (ids[j]>=bins);
-            } else {
+            {
                 #pragma GCC unroll 8
                 for(int j=0;j<len;j++) {
                     int k=ids[j];
@@ -147,15 +114,13 @@ int scan(const float* data,const float* grid,const int* fixed,const float* m,con
                 }
             }
         }
-        #pragma omp master
-        phases[1]=omp_get_wtime()-start-phases[0];
         #pragma omp for schedule(static)
         for(int i=0;i<bins;i+=16) {
             I v=_mm512_setzero_si512();
             for(int t=0;t<omp_get_num_threads();++t) {
                 auto p=reinterpret_cast<__m256i*>(scratch+t*bins+i);
                 v=plus(v,_mm512_cvtepu16_epi32(_mm256_loadu_si256(p)));
-                if constexpr(mode==9) _mm256_storeu_si256(p,_mm256_setzero_si256());
+                _mm256_storeu_si256(p,_mm256_setzero_si256());
             }
             int flat=((i>>18)<<8)+(((i>>8)&1023)<<10)+(i&255);
             _mm512_storeu_ps(out+flat,_mm512_cvtepi32_ps(v));
@@ -166,7 +131,6 @@ int scan(const float* data,const float* grid,const int* fixed,const float* m,con
             out[((i>>18)<<8)+(((i>>8)&1023)<<10)+(i&255)] += 65536.f;
         }
     }
-    phases[2]=omp_get_wtime()-start-phases[0]-phases[1];
     return bad;
 }
 }
@@ -256,7 +220,7 @@ extern "C" void mask4(float* p,int n,float lo,float hi,int threads) {
     for(int i=0;i<n;i++) p[i]=(p[i]==lo || p[i]==hi) ? 0.f : p[i];
 }
 
-extern "C" int pack4(const float* src,int nx,int ny,int nz,int* tags,float* pool,int wide) {
+extern "C" int pack4(const float* src,int nx,int ny,int nz,int* tags,float* pool ) {
     int n=0;
     for(int x=0;x<nx;x+=2) for(int y=0;y<ny;y+=2) for(int z=0;z<nz;z+=2) {
         float lo=1024,hi=0;
@@ -274,24 +238,21 @@ extern "C" int pack4(const float* src,int nx,int ny,int nz,int* tags,float* pool
         if((k==0 || lo>=k+1.f/128) && hi<=k+1-1.f/128) *tags++=~k;
         else {
             *tags++=n;
-            if (wide) {
+            {
                 float temp[27]; std::copy_n(pool+n,27,temp);
                 for(int j=0;j<8;j++) for(int k=0;k<8;k++) {
                     auto at=[](int q) {return (q/4)*9+((q/2)%2)*3+q%2;};
                     pool[n+8*j+k]=temp[at(j)+at(k)];
                 }
             }
-            n+=wide ? 64 : step;
+            n+=64;
         }
     }
     return n;
 }
 extern "C" int scan4(const float* data,const float* grid,const int* fixed,const float* m,const float* boxes,
-         int nx,int ny,int nz,int count,int threads,uint16_t* scratch,float* out,double* phases,const int* tags,int mode) {
+         int nx,int ny,int nz,int count,int threads,uint16_t* scratch,float* out,const int* tags) {
     if(threads<1 || threads>8 || count<1 || count>(1<<24)) return 1;
     for(int d=0;d<12;++d) if(!std::isfinite(m[d])) return 1;
-    auto fn=mode==1 ? scan<1> : mode==2 ? scan<2> : mode==3 ? scan<3> : mode==4 ? scan<4> : mode==5 ? scan<5> :
-            mode==6 ? scan<6> : mode==7 ? scan<7> : mode==8 ? scan<8> : mode==9 ? scan<9> : scan<0>;
-    return fn(data,grid,fixed,m,boxes,nx,ny,nz,count,threads,scratch,out,phases,tags);
+    return scan(data,grid,fixed,m,boxes,nx,ny,nz,count,threads,scratch,out,tags);
 }
-#endif

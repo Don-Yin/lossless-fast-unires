@@ -1,5 +1,7 @@
 // Cascade Lake only. Round-to-nearest, -ffp-contract=off except explicit FMA.
-#if defined(__AVX512F__) && defined(_OPENMP)
+#if !defined(__AVX512F__) || !defined(_OPENMP)
+#error "Requires AVX-512 and OpenMP"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <omp.h>
@@ -8,11 +10,11 @@
 
 // Preserve the on-disk Fortran layout. The affine and scaled image
 // metadata remain the responsibility of the NiTorch reader.
-extern "C" void expand16(const char* bytes,float* out,int size,float scale,int nt){
+extern "C" void expand16(const char* bytes,float* out,size_t n,float scale,int nt){
     #pragma omp parallel for simd num_threads(nt) schedule(static)
-    for(int i=0;i<size;i++){
+    for(size_t i=0;i<n;i++){
         int16_t pixel;
-        __builtin_memcpy(&pixel,bytes+352+2*i,2);
+        __builtin_memcpy(&pixel,bytes + 352 + size_t(i) * 2,2);
         out[i]=float(pixel)*scale;
     }
 }
@@ -25,7 +27,11 @@ struct Projection {
 
 // SumKernel.cpp v2.1.2: four levels, four independent SIMD accumulators,
 // then level, stream, lane and finally thread folds. Whole 256x150 planes.
-template<class V,class T=float> struct Tree {
+template<class T> struct Simd;
+template<> struct Simd<float> { using V = __m256; };
+template<> struct Simd<double> { using V = __m256d; };
+template<class T> struct Tree {
+    using V = typename Simd<T>::V;
     V a[4][4]{};
     T tail[4*sizeof(V)/sizeof(T)]{};
     int rem=0;
@@ -62,20 +68,11 @@ template<class V,class T=float> struct Tree {
         for(int k=0;k<width;k++)s+=v[k];return s;
     }
 };
-float merge(const float *part,int nt,int width){
+float merge(const float *part,int nt){
     if(nt==1)return part[0];
     float s=0;
-    if(width==16){for(int k=0;k<4;k++)s+=part[k]+part[k+4];}
-    else for(int k=0;k<8;k++)s+=part[k];
+    for(int k=0;k<8;k++)s+=part[k];
     return s;
-}
-template<class V> float test(const float* p,int n,int nt){
-    float part[8];
-    for(int t=0;t<nt;t++){Tree<V> tree(n/nt);tree.feed(p+t*(n/nt),n/nt);part[t]=tree.finish();}
-    return merge(part,nt,sizeof(V)/4);
-}
-extern "C" float probe(const float* p,int n,int nt,int width){
-    return width==16?test<__m512>(p,n,nt):test<__m256>(p,n,nt);
 }
 // Match the float32 difference and square, then widen before accumulating.
 extern "C" double objective(const float *values,const float *obs,const int *idx,int n,int nt){
@@ -83,7 +80,7 @@ extern "C" double objective(const float *values,const float *obs,const int *idx,
     #pragma omp parallel num_threads(nt)
     {
         int id=omp_get_thread_num(),chunk=(n+nt-1)/nt,begin=id*chunk,end=std::min(begin+chunk,n);
-        Tree<__m256d,double> tree(end-begin);
+        Tree<double> tree(end-begin);
         alignas(64) double tile[2048];
         for(int b=begin;b<end;b+=2048){
             int m=std::min(end-b,2048);
@@ -137,7 +134,7 @@ struct Gradient {
     }
 };
 
-template<class V> int run(float * __restrict x,float * __restrict r,float * __restrict p,float * __restrict ap,
+static int run(float * __restrict x,float * __restrict r,float * __restrict p,float * __restrict ap,
     const float *sizes,float tau,float penalty,float tol,int limit,int nt,const Projection* sr){
     const int chunk=(sr?sr->plan->out.count():N)/nt;
     float part[8]{},rz=0,alpha=0,beta=0,prev=INFINITY,lo=INFINITY,hi=-INFINITY,pap=0;
@@ -153,7 +150,7 @@ template<class V> int run(float * __restrict x,float * __restrict r,float * __re
             for(int j=plane*slab;j<(plane+1)*slab;j++)p[j]=p[j]*beta+r[j];
         };
         for(int it=0;it<=limit;it++){
-            Tree<V> dot(chunk);
+            Tree<float> dot(chunk);
             const float *src=it?p:x;
             if(sr){
                 if(it>1){
@@ -203,11 +200,11 @@ template<class V> int run(float * __restrict x,float * __restrict r,float * __re
             #pragma omp barrier
             #pragma omp single
             {
-                float s=merge(part,nt,sizeof(V)/4);
+                float s=merge(part,nt);
                 if(it){pap=s;alpha=(1.f/std::max(pap,1.e-12f))*rz;}else rz=s;
             }
             if(!it)continue;
-            Tree<V> norm(chunk);
+            Tree<float> norm(chunk);
             for(int b=id*chunk;b<(id+1)*chunk;b+=4800){
                 int m=std::min(4800,(id+1)*chunk-b);
                 // The pinned ATen add-with-alpha contracts even scalar tails.
@@ -223,7 +220,7 @@ template<class V> int run(float * __restrict x,float * __restrict r,float * __re
             #pragma omp barrier
             #pragma omp single
             {
-                float s=merge(part,nt,sizeof(V)/4);
+                float s=merge(part,nt);
                 beta=s/std::max(rz,1.e-12f);rz=s;
                 float f=alpha*(alpha*pap+2*rz);
                 lo=std::min(lo,f);hi=std::max(hi,f);
@@ -238,7 +235,7 @@ template<class V> int run(float * __restrict x,float * __restrict r,float * __re
 extern "C" int persistent(float *x,float *r,float *p,float *ap,const float *sizes,float tau,float penalty,float tol,int limit,int nt,const Projection* sr){
     if(omp_get_dynamic()||omp_get_thread_limit()<nt||omp_in_parallel())return -1;
     if((nt!=1&&nt!=8)||(sr&&sr->plan->out.count()%nt))return -1;
-    return run<__m256>(x,r,p,ap,sizes,tau,penalty,tol,limit,nt,sr);
+    return run(x,r,p,ap,sizes,tau,penalty,tol,limit,nt,sr);
 }
 
 // Zero padding, no extrapolation. Outside points map to zero before the
@@ -302,7 +299,7 @@ extern "C" void stream(Shape s,const float* src,const float* mat,const float* w,
 }
 void Projection::apply(const float *src,float *dst,int nt)const{
     lines(plan->out,src,mat,w,high,1);
-    const int plane=plan->out.y*plan->out.z,slabs=nt*3;
+    const int plane=plan->out.y*plan->out.z,slabs=std::min(nt*3,plan->out.x);
     #pragma omp for schedule(dynamic,1)
     for(int s=0;s<slabs;s++){
         int lo=s*plan->out.x/slabs,hi=(s+1)*plan->out.x/slabs;
@@ -312,4 +309,3 @@ void Projection::apply(const float *src,float *dst,int nt)const{
         cached::strip<false,true>(*plan,lo-1,high,dst);
     }
 }
-#endif

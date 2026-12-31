@@ -56,7 +56,7 @@ __device__ float entropy_term(float p,const int2 *excepts,unsigned mask) {
     float val=__double2float_rn(log2(double(p)));
     unsigned key=__float_as_uint(p);
     unsigned i=(key*2654435761u)&mask;
-    while(true) {
+    for(size_t probe=0;probe<=mask;++probe) {
         int2 ex=excepts[i];
         if(!ex.x) break;
         if(ex.x==key) { val=__int_as_float(ex.y); break; }
@@ -101,10 +101,13 @@ __global__ void final_chunks(const float *src,float *dst,int partitions) {
         *dst=q;
     }
 }
-static void hist_sum(const float *src,float *tmp,float *dst,int nt) {
+static int hist_sum(const float *src,float *tmp,float *dst,int nt) {
     chunks<<<256,256>>>(src,tmp);
+    CUDA_CHECK(cudaGetLastError());
     chunks<<<16,256>>>(tmp,tmp+65536);
+    CUDA_CHECK(cudaGetLastError());
     final_chunks<<<1,256>>>(tmp+65536,dst,nt);
+    return cudaGetLastError();
 }
 __global__ void prob(float *hist,const float *total,float *terms,const int2 *ex,unsigned mask) {
     int t=blockIdx.x*blockDim.x+threadIdx.x;
@@ -134,14 +137,19 @@ __global__ void score(const float *terms,float *dest) {
     float a=row1024(terms+threadIdx.x),b=row1024(terms+1024+threadIdx.x);
     if(!threadIdx.x) { dest[2]=a; dest[3]=b; dest[4]=-__fdiv_rn(a+b,dest[1]); }
 }
-extern "C" void nmi(float *hist,float *tmp,float *terms,float *dest,const int2 *ex,unsigned mask,int nt) {
-    hist_sum(hist,tmp,dest,nt);
+extern "C" int nmi(float *hist,float *tmp,float *terms,float *dest,const int2 *ex,unsigned mask,int nt) {
+    CUDA_CHECK(hist_sum(hist,tmp,dest,nt));
     prob<<<4096,256>>>(hist,dest,terms,ex,mask);
-    hist_sum(terms,tmp,dest+1,nt);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(hist_sum(terms,tmp,dest+1,nt));
     col_partial<<<256,256>>>(hist,tmp);
+    CUDA_CHECK(cudaGetLastError());
     col_final<<<4,256>>>(tmp,terms,ex,mask);
+    CUDA_CHECK(cudaGetLastError());
     rows<<<128,256>>>(hist,terms+1024,ex,mask);
+    CUDA_CHECK(cudaGetLastError());
     score<<<1,32>>>(terms,dest);
+    return cudaGetLastError();
 }
 
 // Separable zero-padded volume smoothing. One output per lane.
@@ -157,6 +165,7 @@ __global__ void volume_pass(const float *src,float *dst,int n,int step,int size,
     }
     dst[t]=a;
 }
-extern "C" void volume(const float *src,float *dst,int n,int step,int size,const float *k,int taps) {
-    volume_pass<<<(n+255)/256,256>>>(src,dst,n,step,size,k,taps);
+extern "C" int volume(const float *src,float *dst,int n,int step,int size,const float *k,int taps) {
+    volume_pass<<<(size_t(n)+255)/256,256>>>(src,dst,n,step,size,k,taps);
+    return cudaGetLastError();
 }

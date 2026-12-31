@@ -1,197 +1,245 @@
-from ._loader import load
-"""Exact transform caching and overlap-brick histogram tests for pinned CPU/TS."""
+"""Overlap-brick atlas histogram with per-level reference checks."""
+
 import ctypes as ct
-from collections import defaultdict
-from importlib import import_module
 from math import prod
 from pathlib import Path
-from statistics import median
-from time import perf_counter as clock
-from types import SimpleNamespace
-from typing import Any
-
-import numpy as np
 import torch
+from ._loader import load, check
+from .registration import core, costs, kernel, register, specialize
 
-r3: Any = import_module('lossless_fast_unires.r3')
-lib = load('atlas_v4')
-lib.pack4.argtypes = [ct.c_void_p]+[ct.c_int]*3+[ct.c_void_p]*2+[ct.c_int]
-lib.scan4.argtypes = r3.native.scan3.argtypes[:-1]+[ct.c_void_p, ct.c_int]
+lib = load("atlas_v4")
+reference = load("atlas_r2")
+vml = ct.CDLL(str(Path(torch.__file__).parent / "lib/libtorch_cpu.so")).vmsLog2
 
 
-lib.taylor4.argtypes = [ct.c_void_p]*2
-lib.mask4.argtypes = [ct.c_void_p,ct.c_int,ct.c_float,ct.c_float,ct.c_int]
-lib.mask4.restype = None
-lib.smooth4.argtypes = [ct.c_void_p]*4+[ct.c_int]*2
-lib.smooth4.restype = None
+def grids():
+    random = None
+    final = torch.get_rng_state()
+
+    def sampled(dat, vx, samp, jitter=True, device="cpu"):
+        nonlocal random, final
+        if dat.device.type != "cpu" or dat.ndim != 3 or not jitter:
+            return core._get_dat_grid(dat, vx, samp, jitter, device)
+        delta = torch.clamp(torch.tensor((samp,) * 3).float() / vx, 1)
+        strides = delta.round().int().tolist()
+        sl = tuple(slice(None, None, s) for s in strides)
+        # Both calls use seed 0, same shape and generator. Replay the final state too.
+        torch.manual_seed(0)
+        if random is None or random.shape != (*dat.shape, 3):
+            random = torch.rand((*dat.shape, 3), dtype=torch.float32, device="cpu")
+            final = torch.get_rng_state()
+        else:
+            torch.set_rng_state(final)
+        axes = [torch.arange(0, n, s, dtype=torch.float32) for n, s in zip(dat.shape, strides, strict=True)]
+        grid = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1)
+        grid += random[sl] * delta
+        return dat[sl], grid
+
+    return sampled
+
+
+def smooth3():
+    class Native:
+        @staticmethod
+        def conv3d(src, kernel):
+            if kernel.numel() == 1:
+                return core.F.conv3d(src, kernel)
+            if not (
+                src.shape[:2] == kernel.shape[:2] == (1, 1)
+                and src.ndim == kernel.ndim == 5
+                and src.numel() < 2**31
+                and max(kernel.shape) == kernel.numel()
+                and all(t.device.type == "cpu" and t.dtype == torch.float32 for t in (src, kernel))
+            ):
+                raise ValueError("unsupported 3-D shape or dtype")
+            axis = list(kernel.shape[2:]).index(kernel.numel())
+            src, kernel = src.contiguous(), kernel.contiguous()
+            shape = list(src.shape)
+            shape[2 + axis] -= kernel.numel() - 1
+            y = src.new_empty(shape)
+            reference.volume(
+                src.data_ptr(),
+                kernel.data_ptr(),
+                y.data_ptr(),
+                *src.shape[2:],
+                axis,
+                kernel.numel(),
+                torch.get_num_threads(),
+            )
+            return y
+
+    return specialize(core._smooth_for_reg, F=Native)
 
 
 def rescale(dat, mn_out=0, mx_out=511):
     # Under _data_loader the mask for nonfinite inputs is already applied.
     linear = dat.permute(*sorted(range(dat.ndim), key=dat.stride, reverse=True))
-    if not linear.is_contiguous() or dat.dtype != torch.float32 or dat.numel() >= 2**31:
-        return r3.core._rescale(dat, mn_out, mx_out)
+    if (
+        dat.device.type != "cpu"
+        or not linear.is_contiguous()
+        or dat.dtype != torch.float32
+        or dat.numel() >= 2**31
+    ):
+        return core._rescale(dat, mn_out, mx_out)
     lib.mask4(dat.data_ptr(), dat.numel(), linear.min().item(), linear.max().item(), torch.get_num_threads())
-    a = dat.new_tensor([[linear.min(),1], [linear.max(),1]])
-    b = dat.new_tensor([[mn_out],[mx_out]])
-    sf = r3.costs.lmdiv(a,b).squeeze(-1)
-    return dat.mul_(sf[0]).add_(sf[1]).clamp_(mn_out,mx_out)
+    a = dat.new_tensor([[linear.min(), 1], [linear.max(), 1]])
+    b = dat.new_tensor([[mn_out], [mx_out]])
+    sf = costs.lmdiv(a, b).squeeze(-1)
+    return dat.mul_(sf[0]).add_(sf[1]).clamp_(mn_out, mx_out)
 
 
 def exponential(param, basis):
-    x = (basis*param[...,None,None]).sum(dim=-3,keepdim=True).contiguous()
-    if x.dtype == torch.float64 and x.shape == (1,4,4):
+    x = (basis * param[..., None, None]).sum(dim=-3, keepdim=True).contiguous()
+    if x.device.type == "cpu" and x.dtype == torch.float64 and x.shape == (1, 4, 4):
         out = torch.empty_like(x)
         if not lib.taylor4(x.data_ptr(), out.data_ptr()):
             return out[0]
-    return r3.costs.expm(param,basis)
+    return costs.expm(param, basis)
 
 
-class Turbo(r3.Halo):
-    def __init__(self, t, variant=9):
-        super().__init__(t, 'brick')
-        self.variant = variant
+class Histogram:
+    def __init__(self):
+        self.smo = kernel()
         self.results = {}
-        self.scratch.zero_()
+        self.source = self.pool = None
+        self.checked = False
+        self.hist = torch.empty((1024, 1024), dtype=torch.float32, device="cpu")
         self.filtered = torch.empty_like(self.hist)
+        self.terms = torch.empty_like(self.hist)
+        self.scratch = torch.zeros((torch.get_num_threads(), 1024, 1024), dtype=torch.int16, device="cpu")
 
-    def counts(self, image, grid, fixed, raw=None, transform=None):
-        if self.variant == -1:
-            return super().counts(image, grid, fixed, raw, transform)
+    def reorder(self, fixed, grid0):
+        # any paired permutation before integer counting.
+        if self.source is not fixed:
+            x, y, z = fixed.shape
+            ix = torch.arange(fixed.numel(), device="cpu").reshape(x, y, z)
+            ix = costs.F.pad(ix, (0, -z % 16, 0, -y % 8, 0, -x % 4), value=-1)
+            ix = ix.reshape(ix.shape[0] // 4, 4, ix.shape[1] // 8, 8, ix.shape[2] // 16, 16)
+            ix = ix.permute(0, 2, 4, 1, 3, 5).flatten()
+            ix = ix[ix >= 0]
+            f, g = fixed.flatten()[ix].view_as(fixed), grid0.reshape(-1, 3)[ix].view_as(grid0)
+            self.source = fixed
+            self.checked = False
+
+            self.fixed = f.floor().int().contiguous()
+            if self.fixed.min() < 0 or self.fixed.max() > 1023 or not g.isfinite().all():
+                raise ValueError("invalid bins or grid")
+            self.code = ((self.fixed & 255) + ((self.fixed >> 8) << 18)).contiguous()
+            blocks = costs.F.pad(g.reshape(-1, 3), (0, 0, 0, -f.numel() % 512)).view(-1, 512, 3)
+            self.box = torch.cat((blocks.amin(1), blocks.amax(1)), dim=1).contiguous()
+            self.planes = g.movedim(-1, 0).contiguous()
+
+    def counts(self, image, grid, fixed, transform):
+        if not (
+            image.ndim == fixed.ndim == 3
+            and 0 < image.numel() < 2**31
+            and grid.shape == (*fixed.shape, 3)
+            and 0 < fixed.numel() <= 2**24
+            and transform.shape == (4, 4)
+            and all(
+                t.device.type == "cpu" and t.dtype == torch.float32 for t in (image, grid, fixed, transform)
+            )
+        ):
+            raise ValueError("unsupported atlas inputs")
+        self.reorder(fixed, grid)
         if self.pool is None:
-            start = clock()
-            size = prod((d+1)//2 for d in image.shape)
-            wide = self.variant in (6,7,9)
-            step = 64 if wide else 32
-            if size*step >= 1<<31:
-                raise ValueError('brick offset overflow')
-            self.tags = torch.empty(size, dtype=torch.int32)
-            self.pool = torch.empty(size*step, dtype=torch.float32)
+            size = prod((d + 1) // 2 for d in image.shape)
+            if size * 64 >= 1 << 31:
+                raise ValueError("brick offset overflow")
+            self.tags = torch.empty(size, dtype=torch.int32, device="cpu")
+            self.pool = torch.empty(size * 64, dtype=torch.float32, device="cpu")
             src = image.contiguous()
-            used = lib.pack4(src.data_ptr(), *image.shape, self.tags.data_ptr(), self.pool.data_ptr(), wide)
-            if used < 0:
-                raise ValueError('invalid moving source')
-            self.t['pack'] = clock()-start
-            self.t['eligible'] = 1-used/(step*size)
-        return super().counts(image, grid, fixed, raw, transform)
-
-    def native(self, *args):
-        if self.variant == -1:
-            return super().native(*args)
-        if not args[11] or args[10]:
-            raise ValueError('only affine histogram mode supported')
-        ret = lib.scan4(self.pool.data_ptr(), args[1], self.code.data_ptr(), args[11], self.box.data_ptr(),
-                        *args[3:10], self.phases, self.tags.data_ptr(), self.variant)
-        if not self.checked and self.variant not in (2,3):
-            expected = self.hist.clone()
-            tmp = torch.empty(self.scratch.shape, dtype=torch.int32)
-            if r3.r2.lib.fused_v2(*args[:8], tmp.data_ptr(), *args[9:], (ct.c_double*3)()) or not torch.equal(
-                    expected, self.hist):
-                raise ValueError('v4 histogram mismatch')
-        for key, dt in zip(('zero','pull','merge'), self.phases, strict=False):
-            self.t[key] += dt
-        return ret
+            if lib.pack4(check(src), *image.shape, self.tags.data_ptr(), check(self.pool)) < 0:
+                raise ValueError("invalid moving source")
+        transform = transform.contiguous()
+        dims = (*image.shape, fixed.numel(), len(self.scratch))
+        if lib.scan4(
+            self.pool.data_ptr(),
+            self.planes.data_ptr(),
+            self.code.data_ptr(),
+            transform.data_ptr(),
+            self.box.data_ptr(),
+            *dims,
+            self.scratch.data_ptr(),
+            self.hist.data_ptr(),
+            self.tags.data_ptr(),
+        ):
+            raise ValueError("invalid histogram")
+        if not self.checked:
+            tmp = torch.empty_like(self.scratch, dtype=torch.int32)
+            ref = torch.empty_like(self.hist)
+            src = image.contiguous()
+            if reference.fused_v2(
+                check(src),
+                self.planes.data_ptr(),
+                self.fixed.data_ptr(),
+                *dims,
+                tmp.data_ptr(),
+                check(ref),
+                transform.data_ptr(),
+            ) or not torch.equal(ref, self.hist):
+                raise ValueError("histogram mismatch")
+        return self.hist
 
     def evaluate(self, hist):
-        if self.variant != 9:
-            return self.dense(hist)
-        start = clock()
         v, h = self.smo
-        if not self.checked and (v.numel()!=h.numel() or v.numel()%2!=1 or v.numel()>129 or
-                                 not all(k.is_contiguous() and k.dtype == torch.float32 and
-                                         (k>=0).all() and k.isfinite().all() for k in (v,h))):
-            raise ValueError('unsupported separable filter')
+        if not self.checked and (
+            v.numel() != h.numel()
+            or v.numel() % 2 != 1
+            or v.numel() > 129
+            or not all(
+                k.is_contiguous() and k.dtype == torch.float32 and (k >= 0).all() and k.isfinite().all()
+                for k in (v, h)
+            )
+        ):
+            raise ValueError("unsupported separable filter")
         p = self.filtered
-        lib.smooth4(hist.data_ptr(),v.data_ptr(),h.data_ptr(),p.data_ptr(),v.numel(),torch.get_num_threads())
-        if not self.checked:
-            r = v.numel()//2
-            padded = r3.costs.pad(hist, (r,r), side='both')
-            x = r3.costs.F.conv2d(padded[None,None], v)
-            ref = r3.costs.F.conv2d(x,h)[0,0].clamp_min_(0).add_(1e-7)
-            if not torch.equal(p.view(torch.int32),ref.view(torch.int32)):
-                raise ValueError('sparse convolution mismatch')
+        lib.smooth4(
+            hist.data_ptr(), v.data_ptr(), h.data_ptr(), p.data_ptr(), v.numel(), torch.get_num_threads()
+        )
+        first = not self.checked
+        if first:
+            r = v.numel() // 2
+            padded = costs.pad(hist, (r, r), side="both")
+            x = costs.F.conv2d(padded[None, None], v)
+            ref = costs.F.conv2d(x, h)[0, 0].clamp_min_(0).add_(1e-7)
+            if not torch.equal(p.view(torch.int32), ref.view(torch.int32)):
+                raise ValueError("sparse convolution mismatch")
             self.checked = True
-        self.t['conv'] += clock()-start
-        start = clock()
         total = p.sum()
-        ref = p/total if self.check_vml else None
-        if r3.vml is None:
-            raise ValueError('missing VML symbol')
-        r3.native.entropy3(p.data_ptr(),self.terms.data_ptr(),total.data_ptr(),r3.vml,torch.get_num_threads())
+        ref = p / total if first else None
+        lib.entropy3(p.data_ptr(), self.terms.data_ptr(), total.data_ptr(), vml, torch.get_num_threads())
         if ref is not None:
-            if not torch.equal(ref.view(torch.int32),p.view(torch.int32)) or not torch.equal(
-                    (ref*ref.log2()).view(torch.int32),self.terms.view(torch.int32)):
-                raise ValueError('normalization mismatch')
-            self.check_vml = False
-        px,py = p.sum(0,keepdim=True),p.sum(1,keepdim=True)
-        nmi = (torch.sum(px*px.log2())+torch.sum(py*py.log2()))/torch.sum(self.terms)
-        self.t['nmi'] += clock()-start
+            if not torch.equal(ref.view(torch.int32), p.view(torch.int32)) or not torch.equal(
+                (ref * ref.log2()).view(torch.int32), self.terms.view(torch.int32)
+            ):
+                raise ValueError("normalization mismatch")
+        px, py = p.sum(0, keepdim=True), p.sum(1, keepdim=True)
+        nmi = (torch.sum(px * px.log2()) + torch.sum(py * py.log2())) / torch.sum(self.terms)
         return (-nmi).numpy()
 
-    def dense(self, hist):
-        v, h = self.smo
-        a, b = v.numel()//2, h.numel()//2
-        start = clock()
-        if not self.checked:
-            self.padded = hist.new_zeros(1024+2*a, 1024+2*b)
-        self.padded[a:a+1024,b:b+1024].copy_(hist)
-        if not self.checked:
-            ref = r3.costs.pad(hist, (a,b), side='both')
-            if not torch.equal(self.padded, ref):
-                raise ValueError('expected constant zero padding')
-        t1 = clock()
-        mid = r3.r2.convolve(self.padded, v, 1)
-        t2 = clock()
-        y = r3.r2.convolve(mid, h, 1)
-        if not self.checked:
-            x = r3.costs.F.conv2d(self.padded[None,None], v)
-            ref = r3.costs.F.conv2d(x,h)[0,0]
-            if not torch.equal(y.view(torch.int32),ref.view(torch.int32)):
-                raise ValueError('convolution mismatch')
-            self.checked = True
-        self.t['pad'] += t1-start
-        self.t['conv_v'] += t2-t1
-        self.t['conv_h'] += clock()-t2
-        return self.entropy(y)
-
     def cost(self, q, grid0, fixed, mat_fix, dat, mat, mov, metric, basis, mx, fwhm):
-        start = clock()
-        if mov != [0] or metric != 'nmi' or mx != 1023 or fwhm != 7.0:
-            raise ValueError('unexpected atlas parameters')
+        if mov != [0] or metric != "nmi" or mx != 1023 or fwhm != 7.0:
+            raise ValueError("unexpected atlas parameters")
         if self.source is not fixed:
             self.results.clear()
+            self.checked = False
         param = torch.from_numpy(q.flatten())[torch.arange(basis.shape[0])]
         affine = exponential(param, basis)
         if not self.checked:
-            ref = r3.costs.expm(param,basis)
+            ref = costs.expm(param, basis)
             if not torch.equal(affine.view(torch.int64), ref.view(torch.int64)):
-                raise ValueError('Taylor mismatch')
-        transform = r3.costs.lmdiv(mat[0], affine.mm(mat_fix)).to(grid0.dtype)
+                raise ValueError("Taylor mismatch")
+        transform = costs.lmdiv(mat[0], affine.mm(mat_fix)).to(grid0.dtype)
         key = transform.numpy().tobytes()
-        self.t['transform'] += clock()-start
         if key in self.results:
-            self.t['hits'] += 1
             return self.results[key].copy()
-        fixed, grid0 = self.reorder(fixed, grid0)
         hist = self.counts(dat[0], grid0, fixed, transform=transform)
-        if hist is None:
-            raise ValueError('unsupported grid')
-        self.t[f'n{fixed.shape[0]}'] += 1
         result = self.evaluate(hist)
         self.results[key] = result.copy()
-        self.t['cost'] += clock()-start
         return result
 
 
-def instrument(stats, name='brick', *, verbose=True):
-    core = SimpleNamespace(**{**vars(r3.core), '_rescale': rescale})
-    call = r3.r2.specialize(r3.r2.instrument, core=core)
-    return call(stats, 'packed', worker=lambda t, _: Turbo(t), verbose=verbose)
-
-
-def matrices_only(img, rigid=False, device='cpu'):
-    """UniRes matrix callback, same unused reslice slots as R3. Requires Cascade Lake."""
-    if (torch.device(device).type != 'cpu' or torch.__version__ != '2.1.2+cu121' or
-            torch.get_num_threads() not in (1,8) or import_module('nitorch._C').COMPILED_BACKEND != 'TS'):
-        return r3.preproc.atlas_align(img,rigid=rigid,device=device)
-    return instrument({},verbose=False)(img,rigid=rigid,device=device)
+def matrices_only(img, rigid=False, device="cpu"):
+    loader = specialize(core._data_loader, _rescale=rescale, _smooth_for_reg=smooth3())
+    return register(img, rigid, device, Histogram().cost, loader, grids())
