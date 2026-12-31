@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lossless-fast-unires"
+version = "1.0.0"
+description = "Bit-exact acceleration of selected UniRes MRI preprocessing pipelines"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "Don Yin"}, {name = "Kamen A. Tsvetanov"}]
+dependencies = ["numpy==1.26.0", "torch==2.1.2", "nibabel==4.0.2", "scipy==1.10.1", "unires==0.3", "nitorch @ git+https://github.com/balbasty/nitorch.git@8067d60542642a39ab6c6eb5e1157373a9d3dcc3"]
+
+[project.optional-dependencies]
+fastio = ["isal>=1.7"]
+
+[project.scripts]
+lossless-fast-unires = "lossless_fast_unires.cli:main"
+
+[tool.setuptools]
+packages = ["lossless_fast_unires"]
+
+[tool.setuptools.package-data]
+lossless_fast_unires = ["_native/*.so", "_native/*.npy"]

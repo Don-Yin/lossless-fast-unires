@@ -1,0 +1,33 @@
+cff-version: 1.2.0
+message: "If you use lossless-fast-unires, please cite this software and the original UniRes work."
+title: "lossless-fast-unires: Bit-exact CPU and GPU acceleration for UniRes MRI preprocessing"
+type: software
+authors:
+  - family-names: Yin
+    given-names: Don
+    orcid: "https://orcid.org/0000-0002-8971-1057"
+    email: "dy323@cam.ac.uk"
+    affiliation: "Department of Clinical Neurosciences, University of Cambridge"
+  - family-names: Tsvetanov
+    given-names: Kamen A.
+    affiliation: "Department of Clinical Neurosciences, University of Cambridge"
+repository-code: "https://github.com/Don-Yin/lossless-fast-unires"
+url: "https://github.com/Don-Yin/lossless-fast-unires"
+doi: "10.5281/zenodo.25821254"
+license: MIT
+version: "1.0.0"
+date-released: "2026-12-31"
+abstract: >-
+  C++17 / AVX-512 and CUDA bit-exact acceleration of UniRes MRI atlas
+  registration, super-resolution and denoising. Verified across 16 multi-site
+  T1-weighted scans from the public IXI dataset (30.8x to 55.4x on 8 CPU cores;
+  up to 131.6x on a Tesla V100 GPU; 54/54 runs, 234/234 fields and all 54
+  decompressed NIfTI-1 files 0-bit exact against original UniRes) with isolated
+  source-build CLI checks.
+keywords:
+  - magnetic resonance imaging
+  - super-resolution
+  - UniRes
+  - floating-point reproducibility
+  - AVX-512
+  - CUDA

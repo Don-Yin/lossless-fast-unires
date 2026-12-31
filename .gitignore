@@ -1,0 +1,12 @@
+*.so
+*.egg-info/
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+.pytest_cache/
+*.nii
+*.nii.gz
+template-*.npz
+.DS_Store
