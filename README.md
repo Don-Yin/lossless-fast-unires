@@ -67,4 +67,18 @@ lossless-fast-unires verify "$REF_NIFTI" "cpu-reg/u_$(basename "$SCAN")"
 | [Licences](THIRD_PARTY_LICENSES.md) | MIT software, derived IXI figure (CC BY-SA 3.0) and original UniRes papers |
 | [Citation](CITATION.cff) | How to cite this software (DOI [`10.5281/zenodo.25822075`](https://doi.org/10.5281/zenodo.25822075)) |
 
+## Citation
+
+```bibtex
+@software{yin2026losslessfastunires,
+  author    = {Yin, Don and Tsvetanov, Kamen A.},
+  title     = {{lossless-fast-unires}: Bit-exact CPU and GPU acceleration for UniRes MRI preprocessing},
+  year      = {2026},
+  publisher = {Zenodo},
+  version   = {1.0.1},
+  doi       = {10.5281/zenodo.25822075},
+  url       = {https://github.com/Don-Yin/lossless-fast-unires}
+}
+```
+
 Software released under the [MIT License](LICENSE); derived IXI parity figure under [CC BY-SA 3.0](THIRD_PARTY_LICENSES.md). Original UniRes by Brudfors et al. ([arXiv:1909.01140](https://arxiv.org/abs/1909.01140)).
